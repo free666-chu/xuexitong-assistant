@@ -59,12 +59,12 @@
   ok                     本次调用是否成功
   generated_at           数据时间
   profile                {"name","school"}
-  timetable              课表：学期/周次/每天每节课（名称、教室、节次、起止时间）
+  timetable              课表：学期/周次/每天每节课（名称、教室、节次、起止时间），取空间页「课表」应用的新版页面
   courses                每门课：名称、进度(54/199)、百分比、是否完成
   courses_summary        total / finished / unfinished / unfinished_names
   tasks.unexpired        未过期任务（按剩余时间由近及远）
   tasks.expired          已过期任务（最近过期在前）
-  tasks.unknown          页面未给截止时间的任务
+  tasks.unknown          已完成且没有截止时间的任务（未完成又没截止时间的归到 unexpired）
   tasks_summary          total / unexpired / expired / unknown
   skipped_courses        没有「作业考试」选项被跳过的课程
   每条任务字段：course, title, type, status, deadline, deadline_ts,

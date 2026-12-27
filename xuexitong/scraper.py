@@ -183,88 +183,146 @@ TIMETABLE_JS = r"""
 """
 
 
+# 新版课表页地址（空间页里「课表」应用的入口）
+KB_SCHEDULE_URL = "https://kb.chaoxing.com/res/pc/curriculum/schedule.html"
+
+
+def _extract_s_hash(page: Page) -> str:
+    """从空间页 HTML 里提取 SSO 参数 s（32 位 hex），用于访问课表页。"""
+    try:
+        html = page.content()
+        m = re.search(r"s=([0-9a-fA-F]{32})", html)
+        if m:
+            return m.group(1)
+    except Exception:
+        pass
+    return ""
+
+
+# 新版课表页（kb.chaoxing.com/res/pc/curriculum/schedule.html）解析：返回 JSON 字符串
+TIMETABLE_JS_NEW = r"""
+() => {
+  const result = { semester: '', week: '', days: [], periods: [], blocks: [] };
+  const bodyText = document.body.innerText || '';
+  const sm = bodyText.match(/(\d{4}-\d{4})\s*第?\s*([0-9一二三四五六七八九十]+)\s*学期/);
+  if (sm) result.semester = sm[1] + ' 第' + sm[2] + '学期';
+  const wm = bodyText.match(/第\s*(\d+)\s*周/);
+  if (wm) result.week = wm[1];
+
+  const head = document.querySelector('#scheduleHead');
+  if (head) {
+    const weeks = Array.from(head.querySelectorAll('th .week'));
+    const dates = Array.from(head.querySelectorAll('th .weekdate'));
+    weeks.forEach((w, i) => {
+      result.days.push({
+        weekday: (w.innerText || '').trim(),
+        date: dates[i] ? (dates[i].innerText || '').trim() : ''
+      });
+    });
+  }
+
+  const tbl = document.querySelector('#scheduleTable');
+  if (tbl) {
+    const rows = Array.from(tbl.querySelectorAll('tbody tr'));
+    rows.forEach(tr => {
+      const idxEl = tr.querySelector('.sIndex');
+      const idx = (idxEl ? (idxEl.innerText || '') : '').trim();
+      if (!/^\d+$/.test(idx)) return;
+      const times = Array.from(tr.querySelectorAll('.stime')).map(e => (e.innerText || '').trim());
+      const period = parseInt(idx, 10);
+      result.periods.push({ period, start: times[0] || '', end: times[1] || '' });
+      const cells = Array.from(tr.querySelectorAll('td')).filter(td => {
+        const cls = td.className || '';
+        return /(^|\s)col[1-7](\s|$)/.test(cls);
+      });
+      cells.forEach((td, ci) => {
+        const rowspan = td.getAttribute('rowspan');
+        const span = rowspan ? parseInt(rowspan, 10) : 1;
+        const raw = (td.innerText || '').replace(/\s+/g, ' ').trim();
+        if (!raw || raw.indexOf('@') < 0) return;
+        const at = raw.indexOf('@');
+        const name = raw.slice(0, at).trim();
+        const room = raw.slice(at + 1).trim();
+        if (!name && !room) return;
+        result.blocks.push({ day: ci + 1, period, span, name, room });
+      });
+    });
+  }
+  return JSON.stringify(result);
+}
+"""
+
+
 def scrape_timetable(page: Page) -> dict[str, Any]:
+    # 新版课表已从空间首页移到 kb.chaoxing.com 的 schedule 页，先导航过去
+    s = _extract_s_hash(page)
+    url = KB_SCHEDULE_URL + (f"?s={s}" if s else "")
+    try:
+        page.goto(url, wait_until="domcontentloaded")
+        page.wait_for_timeout(4000)
+    except Exception as exc:  # noqa: BLE001
+        log(f"课表页打开失败：{exc}")
+
+    raw = None
     for _ in range(3):
         try:
-            data = page.evaluate(TIMETABLE_JS)
+            raw = page.evaluate(TIMETABLE_JS_NEW)
         except Exception as exc:
             log(f"课表解析异常：{exc}")
-            data = None
-        if data and data.get("blocks"):
+            raw = None
+        if isinstance(raw, str) and raw.strip():
             break
         page.wait_for_timeout(1500)
-    else:
+
+    if not isinstance(raw, str) or not raw.strip():
         save_debug(page, "timetable_failed")
         screenshot(page, "timetable_failed")
         return {"semester": "", "week": "", "days": [], "blocks": []}
 
-    headers = data.get("headers") or []
-    if not headers:
-        headers = [{"day": d, "date": "", "x": 0} for d in ["周一", "周二", "周三", "周四", "周五", "周六", "周日"]]
+    try:
+        data = json.loads(raw)
+    except Exception as exc:  # noqa: BLE001
+        log(f"课表 JSON 解析失败：{exc}")
+        return {"semester": "", "week": "", "days": [], "blocks": []}
 
-    rows = data.get("rows") or []
-    xs = [h["x"] for h in headers]
+    periods = data.get("periods") or []
+    period_times = {str(p["period"]): f'{p["start"]}-{p["end"]}' for p in periods if p.get("period")}
+
     days = []
-    for i in range(7):
-        day_name = headers[i]["day"] if i < len(headers) else f"周{'一二三四五六日'[i]}"
-        date = headers[i].get("date", "") if i < len(headers) else ""
-        days.append({"weekday": day_name, "date": date, "courses": []})
+    for d in (data.get("days") or [])[:7]:
+        days.append({"weekday": d.get("weekday", ""), "date": d.get("date", ""), "courses": []})
 
-    def day_index(cx: int) -> int:
-        if not xs:
-            return 0
-        return min(range(len(xs)), key=lambda i: abs(xs[i] - cx))
-
-    def period_span(top: int, bottom: int) -> list[int]:
-        if not rows:
-            return [0, 0]
-        start = None
-        end = None
-        for r in rows:
-            if start is None and top <= r["bottom"] + 6:
-                start = r["period"]
-            if bottom >= r["top"] - 6:
-                end = r["period"]
-        start = start or rows[0]["period"]
-        end = end or start
-        if end < start:
-            end = start
-        return [start, end]
-
-    for b in data["blocks"]:
-        idx = day_index(b["x"])
-        span = period_span(b["top"], b["bottom"])
-        item = {
-            "name": b["name"],
-            "room": b["room"],
-            "color": b["bg"],
-            "start": span[0],
-            "end": span[1],
-            "start_time": "",
-            "end_time": "",
-        }
-        for r in rows:
-            if r["period"] == span[0]:
-                item["start_time"] = r["start"]
-            if r["period"] == span[1]:
-                item["end_time"] = r["end"]
-        days[idx]["courses"].append(item)
+    for b in data.get("blocks", []):
+        di = (b.get("day") or 1) - 1
+        if di < 0 or di >= len(days):
+            continue
+        p0 = int(b.get("period") or 1)
+        span = int(b.get("span") or 1)
+        p1 = p0 + span - 1
+        start_time = (period_times.get(str(p0), "").split("-") + [""])[0]
+        end_time = (period_times.get(str(p1), "").split("-") + [""])[-1]
+        days[di]["courses"].append(
+            {
+                "name": b.get("name", ""),
+                "room": b.get("room", ""),
+                "color": "",
+                "start": p0,
+                "end": p1,
+                "start_time": start_time,
+                "end_time": end_time,
+            }
+        )
 
     for d in days:
         d["courses"].sort(key=lambda c: c["start"])
-
-    periods = sorted({r["period"] for r in rows}) or list(range(1, 13))
-    period_times = {}
-    for r in rows:
-        period_times[str(r["period"])] = f'{r["start"]}-{r["end"]}'
 
     return {
         "semester": data.get("semester", ""),
         "week": data.get("week", ""),
         "days": days,
-        "periods": periods,
+        "periods": [p["period"] for p in periods if p.get("period")] or list(range(1, 13)),
         "period_times": period_times,
-        "blocks_count": len(data["blocks"]),
+        "blocks_count": len(data.get("blocks", [])),
     }
 
 
@@ -324,38 +382,72 @@ def _parse_course_text(text: str) -> dict[str, Any]:
     return {"name": name, "progress": progress, "percent": percent, "teacher": teacher, "raw": text}
 
 
-def scrape_courses(page: Page) -> list[dict[str, Any]]:
-    clicked = click_by_text(page, "课程", max_x=320)
-    if not clicked:
-        log("未找到左侧『课程』入口，尝试直接加载课程页")
-    page.wait_for_timeout(3500)
-    save_debug(page, "courses_page")
+# 新版学习通（fanyav3）课程入口链接模板
+COURSE_ENTRY_URL = (
+    "https://mooc1-2.chaoxing.com/mooc-ans/visit/stucoursemiddle"
+    "?courseid={courseid}&clazzid={clazzid}&vc=1&cpi={cpi}&ismooc2=1&v=2"
+)
 
+# 从新版课程列表页（visit/interaction）提取课程链接
+COURSES_JS_NEW = r"""
+() => {
+  const out = [];
+  const seen = new Set();
+  for (const a of document.querySelectorAll('a[href]')) {
+    const href = a.href || '';
+    const m = href.match(/courseid=(\d+)/i);
+    const c = href.match(/clazzid=(\d+)/i);
+    const p = href.match(/cpi=(\d+)/i);
+    if (!m || !c) continue;
+    const key = m[1] + '_' + c[1];
+    if (seen.has(key)) continue;
+    const name = (a.innerText || '').trim().split('\n')[0].trim();
+    if (!name || name.length > 40) continue;
+    seen.add(key);
+    out.push({ name, courseid: m[1], clazzid: c[1], cpi: p ? p[1] : '', href });
+  }
+  return out;
+}
+"""
+
+
+def scrape_courses(page: Page) -> list[dict[str, Any]]:
+    """新版学习通：课程列表优先走接口（返回带 cpi 的新课程入口链接）。"""
+    courses = _courses_from_api(page)
+    if courses:
+        return courses
+
+    # 兜底：从课程列表页抓新链接
     try:
-        cards = page.evaluate(COURSES_JS) or []
+        page.goto("https://mooc1-2.chaoxing.com/visit/interaction", wait_until="domcontentloaded")
+        page.wait_for_timeout(4000)
+        cards = page.evaluate(COURSES_JS_NEW) or []
     except Exception:
         cards = []
-
-    courses: list[dict[str, Any]] = []
-    seen_name = set()
+    out: list[dict[str, Any]] = []
+    seen: set[str] = set()
     for card in cards:
-        info = _parse_course_text(card.get("text", ""))
-        name = info["name"]
-        if not name or name in seen_name:
+        name = (card.get("name") or "").strip()
+        cid = str(card.get("courseid") or "")
+        clz = str(card.get("clazzid") or "")
+        key = f"{cid}_{clz}"
+        if not name or key in seen:
             continue
-        seen_name.add(name)
-        info.update(
+        seen.add(key)
+        out.append(
             {
-                "courseid": card.get("courseid"),
-                "clazzid": card.get("clazzid"),
-                "href": card.get("href"),
+                "name": name,
+                "courseid": cid,
+                "clazzid": clz,
+                "cpi": card.get("cpi") or "",
+                "href": card.get("href") or "",
+                "progress": "",
+                "percent": None,
+                "teacher": "",
+                "raw": "",
             }
         )
-        courses.append(info)
-
-    if not courses:
-        courses = _courses_from_api(page)
-    return courses
+    return out
 
 
 def _courses_from_api(page: Page) -> list[dict[str, Any]]:
@@ -368,21 +460,26 @@ def _courses_from_api(page: Page) -> list[dict[str, Any]]:
         )
         data = json.loads(raw)
     except Exception as exc:
-        log(f"课程接口兜底失败：{exc}")
+        log(f"课程接口失败：{exc}")
         return []
 
     out = []
     for ch in data.get("channelList", []) or []:
         content = ch.get("content") or {}
         clazzid = content.get("id") or ch.get("clazzid")
+        cpi = ch.get("cpi") or content.get("cpi") or ""
         course = content.get("course") or {}
         for c in course.get("data", []) or []:
+            cid = c.get("id")
+            if not cid:
+                continue
             out.append(
                 {
                     "name": c.get("name", ""),
-                    "courseid": c.get("id"),
+                    "courseid": cid,
                     "clazzid": clazzid,
-                    "href": f"https://mooc1.chaoxing.com/mycourse/studentcourse?courseId={c.get('id')}&clazzid={clazzid}",
+                    "cpi": cpi,
+                    "href": COURSE_ENTRY_URL.format(courseid=cid, clazzid=clazzid, cpi=cpi),
                     "progress": "",
                     "percent": None,
                     "teacher": c.get("teacherfactor", ""),
@@ -517,6 +614,113 @@ def _guess_status(text: str) -> tuple[str, bool]:
     return "", False
 
 
+def _find_frame(page: Page, keyword: str):
+    for fr in page.frames:
+        if keyword in (fr.url or ""):
+            return fr
+    return None
+
+
+def _wait_frame(page: Page, keyword: str, timeout: int = 12):
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        fr = _find_frame(page, keyword)
+        if fr is not None:
+            return fr
+        page.wait_for_timeout(500)
+    return None
+
+
+def _click_text_in(frame_or_page, text: str, *, exact: bool = False, timeout: int = 5000) -> bool:
+    try:
+        loc = frame_or_page.get_by_text(text, exact=exact).first
+        if loc.count():
+            loc.click(timeout=timeout)
+            return True
+    except Exception:
+        pass
+    return False
+
+
+def parse_remaining(text: str) -> int | None:
+    """把「剩余X天Y小时Z分钟」解析成秒数。"""
+    if not text:
+        return None
+    m = re.search(r"剩余\s*(\d+)\s*天\s*(\d+)\s*小时\s*(\d+)\s*分钟", text)
+    if m:
+        return int(m.group(1)) * 86400 + int(m.group(2)) * 3600 + int(m.group(3)) * 60
+    m = re.search(r"剩余\s*(\d+)\s*小时\s*(\d+)\s*分钟", text)
+    if m:
+        return int(m.group(1)) * 3600 + int(m.group(2)) * 60
+    m = re.search(r"剩余\s*(\d+)\s*天\s*(\d+)\s*小时", text)
+    if m:
+        return int(m.group(1)) * 86400 + int(m.group(2)) * 3600
+    m = re.search(r"剩余\s*(\d+)\s*小时", text)
+    if m:
+        return int(m.group(1)) * 3600
+    m = re.search(r"剩余\s*(\d+)\s*分钟", text)
+    if m:
+        return int(m.group(1)) * 60
+    return None
+
+
+# 从新版 work/list（作业）与 exam-list（考试）iframe 提取条目
+EXTRACT_TASKS_JS = r"""
+() => {
+  const out = [];
+  const seen = new Set();
+  for (const rc of document.querySelectorAll('div.right-content')) {
+    const t = (rc.querySelector('.overHidden2') || {}).innerText || '';
+    const s = (rc.querySelector('.status') || {}).innerText || '';
+    const container = rc.parentElement || rc;
+    const norm = (container.innerText || '').replace(/\s+/g, ' ');
+    const m = norm.match(/剩余[^,;，；。]{0,25}/);
+    const title = t.trim();
+    if (!title) continue;
+    const key = title + '|' + s.trim();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push({ title, status: s.trim(), remaining: m ? m[0].trim() : '' });
+  }
+  return out;
+}
+"""
+
+
+def _extract_tasks(frame, type_name: str, now: float) -> list[dict[str, Any]]:
+    try:
+        items = frame.evaluate(EXTRACT_TASKS_JS) or []
+    except Exception:
+        items = []
+    tasks: list[dict[str, Any]] = []
+    for it in items:
+        title = (it.get("title") or "").strip()
+        status = (it.get("status") or "").strip()
+        remaining_text = (it.get("remaining") or "").strip()
+        if not title:
+            continue
+        remaining_sec = parse_remaining(remaining_text)
+        done = bool(status) and status not in ("未交", "未完成", "未开始", "去完成")
+        if remaining_sec is not None:
+            deadline_ts = now + remaining_sec
+        elif not done and status != "未开始":
+            # 未交但没有剩余时间 = 已过期的作业/考试
+            deadline_ts = now - 1
+        else:
+            deadline_ts = None
+        tasks.append(
+            {
+                "title": title,
+                "type": type_name,
+                "status": status,
+                "done": done,
+                "deadline_text": remaining_text,
+                "deadline_ts": deadline_ts,
+            }
+        )
+    return tasks
+
+
 def scrape_course_tasks(page: Page, course: dict[str, Any]) -> dict[str, Any]:
     href = course.get("href") or ""
     result = {"course": course["name"], "tab_found": False, "tasks": [], "note": ""}
@@ -524,67 +728,61 @@ def scrape_course_tasks(page: Page, course: dict[str, Any]) -> dict[str, Any]:
         result["note"] = "缺少课程链接"
         return result
 
+    # 1) 打开新版课程入口
     try:
         page.goto(href, wait_until="domcontentloaded")
     except Exception as exc:
         result["note"] = f"打开课程失败：{exc}"
         return result
+    page.wait_for_timeout(6000)
 
-    page.wait_for_timeout(2500)
-    for sel in ("text=我知道了", "text=知道了", ".popup-close", ".close-btn"):
-        try:
-            loc = page.locator(sel).first
-            if loc.count() and loc.is_visible():
-                loc.click(timeout=1500)
-        except Exception:
-            pass
+    # 2) 登录失效检测
+    try:
+        for fr in page.frames:
+            if "passport" in (fr.url or ""):
+                result["note"] = "登录已失效：课程页跳转到 passport 登录，请重新登录学习通"
+                save_debug(page, f"course_{course.get('courseid')}_passport")
+                return result
+    except Exception:
+        pass
 
-    if not wait_any_text(page, ["任务中心", "作业考试"], timeout=12):
-        result["note"] = "未找到任务中心"
-        save_debug(page, f"course_{course.get('courseid')}_no_task_center")
+    # 3) 在课程门户 iframe 里点「回到旧版」，切回经典课程页
+    portal = _wait_frame(page, "studentCourse", timeout=10)
+    if portal is None:
+        result["note"] = "未找到课程门户 iframe（可能登录失效或页面结构变化）"
+        save_debug(page, f"course_{course.get('courseid')}_no_portal")
         return result
-
-    ok = click_by_text(page, "作业考试", min_x=300, timeout=8, mode="startswith")
-    if not ok:
-        result["note"] = "该课程没有『作业考试』选项，已跳过"
+    if not _click_text_in(portal, "回到旧版"):
+        result["note"] = "未找到「回到旧版」按钮"
         return result
+    page.wait_for_timeout(6000)
 
     result["tab_found"] = True
-    page.wait_for_timeout(2500)
-    for _ in range(3):
-        items = page.evaluate(TASKS_JS) or []
-        if items:
-            break
-        page.wait_for_timeout(1500)
-
-    scroll_main(page, times=3)
-    items = page.evaluate(TASKS_JS) or items
-
-    save_debug(page, f"course_{course.get('courseid')}_tasks")
-    screenshot(page, f"course_{course.get('courseid')}_tasks")
-
     now = time.time()
-    for it in items:
-        text = it.get("text", "")
-        lines = [ln.strip() for ln in text.split("\n") if ln.strip()]
-        title = _guess_title(lines, it.get("deadline_text", ""))
-        if not title:
-            continue
-        ts = parse_deadline(it.get("deadline_text") or text, now)
-        status, done = _guess_status(text)
-        result["tasks"].append(
-            {
-                "course": course["name"],
-                "courseid": course.get("courseid"),
-                "title": title,
-                "type": _guess_type(text),
-                "status": status,
-                "done": done,
-                "deadline_text": it.get("deadline_text", ""),
-                "deadline_ts": ts,
-            }
-        )
+
+    # 4) 作业
+    try:
+        _click_text_in(page, "作业", exact=True)
+        wf = _wait_frame(page, "work/list", timeout=10)
+        if wf is not None:
+            for it in _extract_tasks(wf, "作业", now):
+                it.update({"course": course["name"], "courseid": course.get("courseid")})
+                result["tasks"].append(it)
+            save_debug(page, f"course_{course.get('courseid')}_tasks")
+    except Exception as exc:  # noqa: BLE001
+        log(f"  《{course.get('name')}》作业抓取异常：{exc}")
+
+    # 5) 考试
+    try:
+        _click_text_in(page, "考试", exact=True)
+        ef = _wait_frame(page, "exam-list", timeout=10)
+        if ef is not None:
+            for it in _extract_tasks(ef, "考试", now):
+                it.update({"course": course["name"], "courseid": course.get("courseid")})
+                result["tasks"].append(it)
+    except Exception as exc:  # noqa: BLE001
+        log(f"  《{course.get('name')}》考试抓取异常：{exc}")
 
     if not result["tasks"]:
-        result["note"] = "作业考试列表为空"
+        result["note"] = "作业/考试列表为空"
     return result

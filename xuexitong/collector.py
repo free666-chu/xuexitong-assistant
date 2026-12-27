@@ -70,11 +70,11 @@ def build_summary(profile: dict, timetable: dict, courses: list[dict], task_resu
                 }
             )
 
-    unexpired = [t for t in tasks_all if t["deadline_ts"] and t["deadline_ts"] >= now]
+    unexpired = [t for t in tasks_all if (t["deadline_ts"] is None and not t.get("done")) or (t["deadline_ts"] and t["deadline_ts"] >= now)]
     expired = [t for t in tasks_all if t["deadline_ts"] and t["deadline_ts"] < now]
-    unknown = [t for t in tasks_all if not t["deadline_ts"]]
+    unknown = [t for t in tasks_all if t["deadline_ts"] is None and t.get("done")]
 
-    unexpired.sort(key=lambda t: t["deadline_ts"])
+    unexpired.sort(key=lambda t: t["deadline_ts"] if t["deadline_ts"] is not None else float("inf"))
     expired.sort(key=lambda t: t["deadline_ts"], reverse=True)
 
     for t in unexpired + expired + unknown:
