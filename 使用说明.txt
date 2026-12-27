@@ -1,0 +1,83 @@
+========================================================
+  学习通任务总结模块 · 使用说明
+========================================================
+
+【这个模块是什么】
+
+  一个给「别的程序」调用的本地模块。其它程序调用一次，
+  它自己就完成：
+    静默复用登录态 → 抓课表 → 抓全部课程 + 统计未完成门数
+    → 逐门课进任务中心抓作业考试 → 按剩余时间由近及远排序
+    → 返回统一 JSON（截止时间 + 天/小时/分钟倒计时）
+
+  它本身不是软件界面，不需要人点来点去。
+
+【一、怎么启动】
+
+  方式1：双击「启动模块.bat」或直接双击「学习通任务总结.exe」
+         → 启动接口服务：http://127.0.0.1:8765
+         → 手机/同 Wi-Fi 设备也能调（监听 0.0.0.0）
+
+  方式2：命令行
+         学习通任务总结.exe             启动接口服务(仅本机)
+         学习通任务总结.exe serve --lan 启动接口服务(局域网可调)
+         学习通任务总结.exe fetch       爬一次，stdout 输出纯 JSON
+         学习通任务总结.exe login       只登录并保存登录态
+         学习通任务总结.exe show        终端打印上次结果
+
+【二、别的程序怎么调】
+
+  ① HTTP（任意语言 / 手机 App / 电脑程序）
+      POST http://127.0.0.1:8765/api/fetch        ← 主入口，调用即完整爬取
+      GET  http://127.0.0.1:8765/api/fetch
+      POST http://127.0.0.1:8765/api/fetch?only=tasks&status=unexpired
+      GET  http://127.0.0.1:8765/api/tasks?status=unexpired|expired|all
+      GET  http://127.0.0.1:8765/api/courses
+      GET  http://127.0.0.1:8765/api/timetable
+      GET  http://127.0.0.1:8765/health
+      （加 ?cache=1 只读上次结果不重爬；加 &fresh=1 强制重爬）
+
+  ② 子进程
+      学习通任务总结.exe fetch > result.json
+
+  ③ Python import
+      from xuexitong import fetch_all, fetch_tasks
+      data = fetch_all()
+
+  示例脚本见同目录「调用示例.py」（只用标准库）。
+
+【三、登录（持久登录）】
+
+  · 第一次使用需要登录一次：
+      双击「学习通任务总结.exe login」→ 弹出 Edge → 扫码/账密登录
+    或者不做任何事，直接调一次 /api/fetch，它会自己弹窗等你登录。
+  · 登录态保存在同目录 .profile\ 里，之后调用全程无窗口静默运行。
+  · 登录失效时，下一次调用会自动重新弹窗等扫码，登录完自动继续。
+
+【四、返回的 JSON 里有什么】
+
+  ok                     本次调用是否成功
+  generated_at           数据时间
+  profile                {"name","school"}
+  timetable              课表：学期/周次/每天每节课（名称、教室、节次、起止时间）
+  courses                每门课：名称、进度(54/199)、百分比、是否完成
+  courses_summary        total / finished / unfinished / unfinished_names
+  tasks.unexpired        未过期任务（按剩余时间由近及远）
+  tasks.expired          已过期任务（最近过期在前）
+  tasks.unknown          页面未给截止时间的任务
+  tasks_summary          total / unexpired / expired / unknown
+  skipped_courses        没有「作业考试」选项被跳过的课程
+  每条任务字段：course, title, type, status, deadline, deadline_ts,
+               remaining_seconds, remaining_text("X天X小时X分钟"), expired
+
+【五、常见问题】
+
+  · 手机调不通：Windows 防火墙弹窗时选「允许访问」；手机和电脑连同一个 Wi-Fi。
+  · 端口被占用：学习通任务总结.exe serve --port 8800
+  · 抓到的任务为空：把 data\debug\ 里的页面快照留下用于排查；
+    或删掉 .profile 目录重新 login。
+
+【六、注意】
+
+  仅抓取本机使用者本人账号的学习数据，请勿用于他人账号。
+========================================================

@@ -1,0 +1,12 @@
+# 登录态、抓取结果和打包产物都不进仓库
+.profile/
+data/
+build/
+dist/
+
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+*.log
+.DS_Store
